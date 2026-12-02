@@ -19,25 +19,25 @@ Based on raw_connection_server.py implementation.
 Provides connection management, send/receive functionality using raw sockets.
 """
 
+import secrets
 import socket
 import struct
 import sys
 import threading
 import time
 import queue
-from collections import namedtuple, deque
+from collections import deque
 from dataclasses import dataclass
 import netifaces
 
 # Import streaprout packet dispatcher functions
 from .streaprous_packet_dispatcher import (
     start_packet_dispatcher,
-    stop_packet_dispatcher,
     get_packet_queue,
     remove_packet_queue,
-    _packet_dispatcher_lock,
     _SYN_KEY,
 )
+from .streaprous_congestion_control import CubicCongestionControl
 
 # Global table to manage multiple connection
 # The mapping include {key: value} as { (client_ip, client_port): conn_struct }
@@ -59,21 +59,33 @@ DEFAULT_INTERFACE_NAME = "lo0"
 # ---------------------------------------------------------------------------
 # Reliability helpers
 # ---------------------------------------------------------------------------
-MSS = 1460
+MTU = 1500                                   # kích thước tối đa của một IP datagram trên Ethernet
+IP_HEADER_LEN = 20                           # IPv4 header không có option, IHL = 5 (slide 4-43)
+TCP_HEADER_LEN = 20                          # TCP header không có option, data offset = 5 (slide 3-78)
+MSS = MTU - IP_HEADER_LEN - TCP_HEADER_LEN   # payload TCP tối đa mỗi segment = 1460 (slide 3-77)
 DEFAULT_RCV_BUFFER = 65535   # dung lượng buffer nhận, cũng là max của trường window 16 bit (slide 3-78)
 M32 = 0xFFFFFFFF
 
-def seq_diff(a, b):
-    """a - b in modulo 2^32 arithmetic, returned as a signed number (handles sequence number wraparound)."""
-    d = (a - b) & M32
-    return d - (M32 + 1) if d >= 0x80000000 else d
+def seq_diff(seq, other):
+    """seq - other trong số học modulo 2^32, trả về số có dấu (xử lý sequence number wraparound)."""
+    difference = (seq - other) & M32
+    return difference - (M32 + 1) if difference >= 0x80000000 else difference
 
 def split_into_segments(payload, mss=MSS):
-    return [payload[offset:offset + mss] for offset in range(0, len(payload), mss)] # slide 77 chapter 3
+    """Chia payload thành các segment, mỗi segment mang tối đa 1 MSS byte dữ liệu (slide 3-77).
+    Helper theo slide 3-77, dùng cho test/tài liệu: run_conn_send hiện chia inline theo send_budget
+    (min(peer_rwnd, cwnd) - in_flight) nên không gọi hàm này."""
+    return [payload[offset:offset + mss] for offset in range(0, len(payload), mss)] # slide 3-77
+
+def generate_initial_sequence():
+    """ISN của server: số ngẫu nhiên 32 bit cho từng connection (slide 3-101: mỗi bên tự chọn init seq num).
+    Ngẫu nhiên để không đoán được và để connection mới không trùng sequence với connection cũ cùng 4-tuple.
+    Phía client không random: client_seq lấy từ SYN của peer (pkt_seq + 1)."""
+    return secrets.randbits(32)
 
 # --- RTT / RTO estimation and retransmission (slide 82, 83 chapter 3) ---
-ALPHA = 0.125       # weight of the new sample in EstimatedRTT
-BETA = 0.25         # weight of the new sample in DevRTT
+RTT_ALPHA = 0.125   # weight of the new sample in EstimatedRTT
+RTT_BETA = 0.25     # weight of the new sample in DevRTT
 INITIAL_RTO = 1.0   # seconds, used when no RTT samples are available
 MIN_RTO = 0.2       # seconds, lower bound (RTT in LAN networks is very small)
 MAX_RTO = 10.0      # seconds, upper bound
@@ -93,8 +105,8 @@ class RttEstimator:
             self.est = sample
             self.dev = sample / 2
         else:
-            self.dev = (1 - BETA) * self.dev + BETA * abs(sample - self.est)    # slide 83 chapter 3: DevRTT = (1-beta)*DevRTT + beta*abs(SampleRTT - EstimatedRTT).
-            self.est = (1 - ALPHA) * self.est + ALPHA * sample  # slide 82 chapter 3: # EstimatedRTT = (1-alpha)*EstimatedRTT + alpha*SampleRTT.
+            self.dev = (1 - RTT_BETA) * self.dev + RTT_BETA * abs(sample - self.est)    # slide 83 chapter 3: DevRTT = (1-beta)*DevRTT + beta*abs(SampleRTT - EstimatedRTT).
+            self.est = (1 - RTT_ALPHA) * self.est + RTT_ALPHA * sample  # slide 82 chapter 3: # EstimatedRTT = (1-alpha)*EstimatedRTT + alpha*SampleRTT.
         calculated_rto = self.est + 4 * self.dev    # Chapter 3, slide 3-83: TimeOutInterval = EstimatedRTT + 4*DevRTT.
         self.rto = min(max(calculated_rto, MIN_RTO), MAX_RTO)
 
@@ -130,10 +142,13 @@ def on_ack(conn, segment, received_at):
             conn.last_activity = time.time()
             pure_ack = (not segment.payload and not (segment.flags & 0x07)) # ko có SYN/RST/FIN
             same_window = segment.window == conn.last_ack_window
-            if conn.unacked and pure_ack and same_window:
+            probe_reply = segment.window == 0   # ACK trả lời probe khi zero window không phải dấu hiệu mất gói
+            if conn.unacked and pure_ack and same_window and not probe_reply:
                 conn.dup_ack_count += 1
-                if conn.dup_ack_count == 3:
+                flight_size = seq_diff(conn.server_seq, conn.send_base)
+                if conn.congestion.on_duplicate_ack(conn.dup_ack_count, flight_size, conn.server_seq):
                     conn.fast_retransmit_pending = True # slide 88 chapter 3: 3 duplicate ACK cần fast retransmit
+                    log_congestion(conn, "FAST_RETRANSMIT")
             else:
                 conn.dup_ack_count = 0
             conn.last_ack_window = segment.window
@@ -166,7 +181,11 @@ def on_ack(conn, segment, received_at):
             conn.rtt.update(rtt_sample)
         conn.dup_ack_count = 0
         conn.retry_count = 0
-        conn.fast_retransmit_pending = False
+        partial_ack = conn.congestion.on_new_ack(progress, ack, received_at)    # slide 3-123, 3-125: ACK mới điều chỉnh cwnd
+        conn.fast_retransmit_pending = partial_ack and bool(conn.unacked)       # partial ACK: gửi lại lỗ kế tiếp (NewReno)
+        if not conn.unacked:
+            conn.congestion.on_idle()
+        log_congestion(conn, "ACK")
         conn.last_ack_window = segment.window
         # slide 146 chapter 3: còn dữ liệu chưa ACK -> khởi động lại timer, ACK hết dữ liệu -> dừng timer
         if conn.unacked:
@@ -198,9 +217,9 @@ class conn_struct:
         client_port,
         server_ip,
         server_port,
-        state="LISTEN",
-        server_seq=2000,
-        client_seq=0,
+        state,
+        server_seq,
+        client_seq,
         expected_final_ack=0,
         last_activity=None,
         send_base=None,
@@ -228,13 +247,14 @@ class conn_struct:
         self.fast_retransmit_pending = False
         self.last_ack_window = None
         self.peer_rwnd = 65535   # rwnd của peer = window nó quảng bá gần nhất, tối đa 65535 (slide 3-78, 3-94/3-95)
+        self.congestion = CubicCongestionControl(MSS)   # slide 3-120..3-127: sender chỉ đọc conn.congestion.cwnd
 
         # Khóa đồng bộ dùng chung
         self.cv = threading.Condition()
-        self.send_lock = threading.Lock()
 
         # Các trường phía receiver
         self.recv_buffer = bytearray()
+        self.out_of_order = {}   # seq -> payload, segment đến sớm chờ lấp gap (slide 3-79, 3-85)
         self.rcv_buffer_size = DEFAULT_RCV_BUFFER   # RcvBuffer: dung lượng tối đa của buffer nhận (slide 3-94)
         self.peer_eof = False
         self.error = None
@@ -244,12 +264,6 @@ class conn_struct:
         """rwnd = RcvBuffer - số byte còn nằm trong buffer chưa được app đọc (slide 3-94, 3-95), kẹp trong 16 bit."""
         with self.cv:
             return max(0, min(self.rcv_buffer_size - len(self.recv_buffer), 0xFFFF))
-
-    def _replace(self, **kwargs):
-        with self.cv:
-            for k, v in kwargs.items():
-                setattr(self, k, v)
-        return self
 
 def classify_segment(rcv_next, seq, length):
     """ Phân loại segment nhạn được so với byte mong đợi tiếp theo rcv_next """
@@ -264,10 +278,66 @@ def classify_segment(rcv_next, seq, length):
     return "gap" # d>0: gói đến sớm hơn rcv_next, có gap (3-68, 3-85)
 
 def send_budget(conn):
-    """Số byte MỚI sender còn được phép gửi ngay lúc này (flow control).
-    in_flight = NextSeqNum - SendBase; budget = peer_rwnd - in_flight (slide 3-94, 3-95)."""
+    """Số byte MỚI sender còn được phép gửi ngay lúc này (flow control + congestion control).
+    in_flight = NextSeqNum - SendBase (slide 3-146)
+    window = min(peer_rwnd, cwnd): flow control (slide 3-94, 3-95) và congestion control (slide 3-122)
+    budget = window - in_flight, tức LastByteSent - LastByteAcked <= window."""
     in_flight = seq_diff(conn.server_seq, conn.send_base)
-    return max(0, conn.peer_rwnd - in_flight)
+    window = min(conn.peer_rwnd, int(conn.congestion.cwnd))
+    return max(0, window - in_flight)
+
+def log_congestion(conn, event):
+    """In một dòng trạng thái congestion control của connection."""
+    congestion = conn.congestion
+    print(f"[CUBIC] event={event} conn={conn.client_ip}:{conn.client_port} "
+          f"cwnd={int(congestion.cwnd)} ssthresh={int(congestion.ssthresh)} phase={congestion.phase}")
+
+def buffer_out_of_order(session, seq, payload):
+    """Đệm segment đến sớm (có gap phía trước) để không phải chờ peer gửi lại (slide 3-79, 3-85).
+    Trả về "buffered", "dropped" (peer sẽ gửi lại) hoặc "closed" (session đã đóng, không ACK).
+    Chỉ nhận khi toàn bộ payload nằm trong cửa sổ đã quảng bá (slide 3-94) và tổng byte đang đệm
+    không vượt rwnd, nhờ đó recv_buffer + out_of_order không bao giờ vượt RcvBuffer."""
+    with session.cv:
+        if session.state == "CLOSED" or session.error is not None:
+            return "closed"
+        advertised_window = session.get_rwnd()
+        buffered_bytes = sum(len(held) for held in session.out_of_order.values())
+        inside_window = seq_diff(seq, session.client_seq) + len(payload) <= advertised_window
+        within_budget = buffered_bytes + len(payload) <= advertised_window
+        if seq in session.out_of_order or not inside_window or not within_budget:
+            return "dropped"
+        session.out_of_order[seq] = payload
+        return "buffered"
+
+def deliver_buffered_segments(session):
+    """Ghép các segment đã đệm vào byte stream khi gap được lấp. Gọi khi đang giữ session.cv.
+    Dừng ở gap kế tiếp; segment chồng lấn chỉ lấy phần đuôi chưa nhận (slide 3-79)."""
+    while True:
+        reachable = [seq for seq in session.out_of_order if seq_diff(session.client_seq, seq) >= 0]
+        if not reachable:
+            return
+        for seq in reachable:
+            payload = session.out_of_order.pop(seq)
+            already_received = seq_diff(session.client_seq, seq)   # số byte đầu đã nhận trước đó
+            if already_received < len(payload):
+                session.recv_buffer.extend(payload[already_received:])
+                session.client_seq = (seq + len(payload)) & M32
+
+def commit_in_order_payload(session, payload):
+    """Ghi payload bắt đầu đúng tại client_seq vào recv_buffer, rồi ghép các segment đã đệm.
+    Kiểm tra lại state/error trong cùng khối giữ session.cv để không nhận và ACK dữ liệu sau CLOSED.
+    Trả về "accepted", "no_room" (hết chỗ trong RcvBuffer, slide 3-94) hoặc "closed"."""
+    with session.cv:
+        if session.state == "CLOSED" or session.error is not None:
+            return "closed"
+        if len(payload) > session.get_rwnd():
+            return "no_room"
+        session.client_seq = (session.client_seq + len(payload)) & M32
+        session.recv_buffer.extend(payload)
+        deliver_buffered_segments(session)
+        session.last_activity = time.time()
+        session.cv.notify_all()
+        return "accepted"
 
 def register_keep_port_alive(listen_ip="0.0.0.0", listen_port=22239, retry_interval=10):
     """
@@ -309,7 +379,7 @@ def register_keep_port_alive(listen_ip="0.0.0.0", listen_port=22239, retry_inter
                 print(f"[Streap_raw] register_keep_port_alive: Fail port registration with error {e}")
             finally:
                 if standard_sock:
-                    print(f"[Streap_raw] register_keep_port_alive: Close socket...")
+                    print("[Streap_raw] register_keep_port_alive: Close socket...")
                     standard_sock.close()
 
             print(f"[Streap_raw] register_keep_port_alive: Retry port registration in {retry_interval}s... (attempt #{attempt + 1})")
@@ -343,16 +413,16 @@ def verify_tcp_checksum(packet):
     Grounded in Chapter 4 (Slide 4-43: IP datagram format) and
     Chapter 3 (Slide 3-31..3-34, 3-78: Internet checksum & TCP segment structure).
     """
-    if not isinstance(packet, (bytes, bytearray)) or len(packet) < 40: # gói IPv4 + TCP tối thiểu 40 bytes (Slide 4-43, 3-78)
+    if not isinstance(packet, (bytes, bytearray)) or len(packet) < IP_HEADER_LEN + TCP_HEADER_LEN: # gói IPv4 + TCP tối thiểu 40 bytes (Slide 4-43, 3-78)
         return False
 
     version = (packet[0] >> 4) & 0x0F
     ihl = (packet[0] & 0x0F) * 4 # kiểm tra đúng IPv4 và độ dài IP header >= 20 bytes (Slide 4-43)
-    if version != 4 or ihl < 20 or len(packet) < ihl + 20:
+    if version != 4 or ihl < IP_HEADER_LEN or len(packet) < ihl + TCP_HEADER_LEN:
         return False
 
     total = struct.unpack('!H', packet[2:4])[0]
-    if total < ihl + 20 or len(packet) < total: # đảm bảo total length hợp lệ và gói không bị cắt cụt (Slide 4-43)
+    if total < ihl + TCP_HEADER_LEN or len(packet) < total: # đảm bảo total length hợp lệ và gói không bị cắt cụt (Slide 4-43)
         return False
 
     if packet[9] != socket.IPPROTO_TCP: # giao thức tầng trên phải là TCP = 6 (Slide 4-43)
@@ -360,7 +430,7 @@ def verify_tcp_checksum(packet):
 
     tcp = packet[ihl:total]
     tcp_header_len = ((tcp[12] >> 4) & 0x0F) * 4 # kiểm tra head len của TCP >= 20 và <= len(tcp) (Slide 3-78)
-    if tcp_header_len < 20 or len(tcp) < tcp_header_len:
+    if tcp_header_len < TCP_HEADER_LEN or len(tcp) < tcp_header_len:
         return False
 
     pseudo = packet[12:16] + packet[16:20] + struct.pack('!BBH', 0, socket.IPPROTO_TCP, len(tcp))
@@ -381,7 +451,7 @@ def build_tcp_packet(src_ip, dest_ip, src_port, dst_port, seq, ack_seq, syn=0, a
          fin=0     FIN flag
     """
     flags = (ack << 4) + (syn << 1) + fin
-    offset_res = (5 << 4) + 0  # 20 bytes data offset (5 * 4)
+    offset_res = (TCP_HEADER_LEN // 4) << 4  # data offset = 5 từ (20 bytes), slide 3-78
     if window is None:
         window = DEFAULT_RCV_BUFFER            # không truyền window (vd SYN-ACK): báo buffer mặc định
     window = max(0, min(window, 0xFFFF))       # trường window của TCP dài 16 bit (slide 3-78)
@@ -421,15 +491,14 @@ def build_ip_header(src_ip, dest_ip, protocol, payload_len):
          protocol     Protocol number
          payload_len  Payload length
     """
-    version_ihl = (4 << 4) | 5  # Version 4, IHL 5 (20 bytes)
+    version_ihl = (4 << 4) | (IP_HEADER_LEN // 4)  # Version 4, IHL = 5 từ (20 bytes), slide 4-43
     tos = 0
-    total_len = 20 + payload_len  # IP header + payload
+    total_len = IP_HEADER_LEN + payload_len  # IP header + payload
 
     # TODO: We draft with no-fragment package
     #       Full implementation must include fragment
     #       handling function
     identification = 0x1234
-    flags_fragment = 0x4000
     flags_offset = 0 
     ttl = 64
     draft_checksum = 0
@@ -468,13 +537,17 @@ def send_tcp_data_segment(s, src_ip, dest_ip, src_port, dst_port, seq, ack_seq, 
          ack          ACK flag
          payload      Payload
 
+    Raises:
+         ValueError   payload dài hơn MSS (slide 3-77: mỗi segment mang tối đa 1 MSS byte dữ liệu)
     """
+    if len(payload) > MSS:
+        raise ValueError(f"payload {len(payload)} byte vượt MSS {MSS}")
 
     # TODO: Hardcode for fast data pushing
     #       The setting PSH + ACK
     #       need to modify in full schema
     flags = 0x18
-    offset_res = (5 << 4) + 0
+    offset_res = (TCP_HEADER_LEN // 4) << 4  # data offset = 5 từ (20 bytes), slide 3-78
     if window is None:
         window = DEFAULT_RCV_BUFFER            # không truyền window (vd SYN-ACK): báo buffer mặc định
     window = max(0, min(window, 0xFFFF))       # trường window của TCP dài 16 bit (slide 3-78)
@@ -568,7 +641,7 @@ def create_raw_socket() -> socket.socket:
         # TODO: port listener need to be post-procesed later
         #       raw_socket ignore the transport protocol deatails
 
-        print(f"[Streap_raw] Create raw socket binding for 0.0.0.0 listening")
+        print("[Streap_raw] Create raw socket binding for 0.0.0.0 listening")
         return sock
     except PermissionError:
         print("Error: Root privileges required (sudo).")
@@ -642,10 +715,6 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
     else:
         send_ip = listen_ip
     
-    server_seq = 2000
-    client_ip = None
-    client_port = None
-
     print(f"[Streap_raw] accept: Waiting for incoming connections on {listen_ip}:{listen_port} (send_ip={send_ip})...")
     try:
         while True:
@@ -653,7 +722,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             syn_q = get_packet_queue(_SYN_KEY)
             try:
                 packet, addr = syn_q.get(timeout=1.0)
-                print(f"[Streap_raw] accept: Got packet from SYN queue")
+                print("[Streap_raw] accept: Got packet from SYN queue")
             except queue.Empty:
                 continue
 
@@ -664,7 +733,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             tcp_packet = packet[ihl:total]
 
             # Unpack the received TCP header
-            tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+            tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:TCP_HEADER_LEN])
             src_port, dest_port, pkt_seq, pkt_ack, flags = (
                 tcph[0],
                 tcph[1],
@@ -695,20 +764,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
             q = get_packet_queue(client_key)
             print(f"[Streap_raw] accept: Createet per-connection queue for {client_key}")
             with connections_lock:
-                # Declare initialized session if not available
-                if client_key not in connections:
-                    connections[client_key] = conn_struct(
-                        client_ip=client_ip,
-                        client_port=client_port,
-                        server_ip=send_ip,
-                        server_port=listen_port,
-                        state="LISTEN",
-                        server_seq=2000,
-                        client_seq=0,
-                        expected_final_ack=0,
-                        last_activity=time.time()
-                    )
-                session = connections[client_key]
+                session = connections.get(client_key)   # None nếu chưa có handshake nào cho client này
 
                         
             # Perform 3 handshake step
@@ -724,7 +780,9 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     handshake_in_progress[client_key] = True
 
                 # STEP 2: Reply SYN-ACK immediately
-                # Build TCP packet for SYN-ACK
+                # ISN của server: sinh mới cho từng connection (slide 3-101), dùng lại đúng giá trị này cho SYN-ACK gửi lại.
+                # client_seq không random: lấy từ SYN của peer, ACK của SYN = pkt_seq + 1.
+                server_seq = generate_initial_sequence()
                 next_ack = (pkt_seq + 1) & M32
                 syn_ack_packet = build_tcp_packet(send_ip, client_ip, listen_port, client_port,
                                                   seq=server_seq, ack_seq=next_ack, syn=1, ack=1)
@@ -781,7 +839,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     total = struct.unpack('!H', packet[2:4])[0]
                     tcp_packet = packet[ihl:total]
 
-                    tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+                    tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:TCP_HEADER_LEN])
                     src_port, dest_port, pkt_seq, pkt_ack, flags = (
                         tcph[0],
                         tcph[1],
@@ -845,7 +903,7 @@ def accept(s: socket.socket, listen_ip: str, listen_port: int, interface_name: s
                     connections.pop(client_key, None)
                 continue
                 
-            if session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1 and pkt_ack == session.expected_final_ack and pkt_seq == session.client_seq:
+            if session is not None and session.state == "SYN_RCVD" and syn_flag == 0 and ack_flag == 1 and pkt_ack == session.expected_final_ack and pkt_seq == session.client_seq:
                 print(f"[Streap_raw] accept: handshake3 received Final ACK from Client on SYN queue (Seq={pkt_seq}, Ack={pkt_ack})")
                 print(f"[Streap_raw] accept: Fallback - got final ACK on SYN queue for {client_ip}:{client_port}")
                 tcp_header_len = ((tcp_packet[12] >> 4) & 0x0F) * 4
@@ -935,7 +993,7 @@ def run_conn_recv(s: socket.socket, session: conn_struct) -> bytes:
                 tcp_packet = packet[ihl:total]
 
                 # Unpack the received TCP header
-                tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
+                tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:TCP_HEADER_LEN])
                 src_port, dest_port, pkt_seq, pkt_ack, flags, window = (
                     tcph[0],
                     tcph[1],
@@ -1009,17 +1067,19 @@ def run_conn_recv(s: socket.socket, session: conn_struct) -> bytes:
                     app_payload = tcp_packet[tcp_header_len:]
                     
                     if len(app_payload) > 0:
-                        if session.peer_eof or session.state not in ("ESTABLISHED", "FIN_WAIT_1", "FIN_WAIT_2"):
+                        with session.cv:
+                            session_closed = session.state == "CLOSED" or session.error is not None
+                            accepting_data = (not session.peer_eof) and session.state in ("ESTABLISHED", "FIN_WAIT_1", "FIN_WAIT_2")
+                        if session_closed:
+                            print(f"[Streap_raw] run_conn_recv: session closed, drop {len(app_payload)}B seq={pkt_seq}, no ACK")
+                        elif not accepting_data:
                             if not fin_flag:
                                 send_pure_ack(s, session)   # dup ACK mang window hiện tại
-                        else:                            
+                        else:
                             print(f"[Streap_raw] Received {len(app_payload)} bytes of data from {client_ip}:{client_port}")
                             print(f"[Streap_raw] Received payload: {app_payload[:100]}...")
-                        
-                        # # Send ACK for received data IMMEDIATELY (fast path)
-                        # next_ack = pkt_seq + len(app_payload)
-                        
-                        # Order check: accept only the segment that starts at the expected byte (client_seq)
+
+                            # Order check (slide 3-79, 3-85): in_order/partial_overlap -> ghi vào stream, gap -> đệm, duplicate -> dup ACK
                             kind = classify_segment(session.client_seq, pkt_seq, len(app_payload))
                             if kind == "partial_overlap":
                                 overlap_bytes = -seq_diff(pkt_seq, session.client_seq) # số byte đầu bị trùng
@@ -1027,18 +1087,19 @@ def run_conn_recv(s: socket.socket, session: conn_struct) -> bytes:
                                 print(f"[Streap_raw] run_conn_recv: partial_overlap seq={pkt_seq}, trimmed {overlap_bytes}B, kept {len(app_payload)}B")
                             if kind in ("in_order", "partial_overlap"):
                                 # flow control (slide 3-94): từ chối byte không vừa buffer nhận (ACK với ack cũ, window hiện tại)
-                                if len(app_payload) > session.get_rwnd():
+                                # trạng thái được kiểm tra lại trong lúc ghi; ACK gửi ngoài khóa
+                                outcome = commit_in_order_payload(session, app_payload)
+                                if outcome == "no_room":
                                     print(f"[Streap_raw] run_conn_recv: no room in receive buffer (rwnd={session.get_rwnd()}), not accepted")
                                     send_pure_ack(s, session)
-                                else:
-                                    next_ack = (session.client_seq + len(app_payload)) & M32
-                                    with session.cv:   # LƯU TRƯỚC để window quảng bá đã tính các byte vừa nhận (slide 3-94/3-95)
-                                        session.client_seq = next_ack
-                                        session.recv_buffer.extend(app_payload)
-                                        session.last_activity = time.time()
-                                        session.cv.notify_all()
-                                    window = send_pure_ack(s, session)
-                                    print(f"[Streap_raw] Sent ACK for data (Ack={next_ack}, window={window})")
+                                elif outcome == "accepted":
+                                    window = send_pure_ack(s, session)   # ACK sau khi lưu để window quảng bá đã tính các byte vừa nhận (slide 3-94/3-95)
+                                    print(f"[Streap_raw] Sent ACK for data (Ack={session.client_seq}, window={window})")
+                            elif kind == "gap":
+                                outcome = buffer_out_of_order(session, pkt_seq, app_payload)
+                                print(f"[Streap_raw] run_conn_recv: gap seq={pkt_seq}, expected={session.client_seq} -> {outcome}, dup ACK")
+                                if outcome != "closed":
+                                    send_pure_ack(s, session)   # dup ACK mang window hiện tại, ack vẫn là client_seq (slide 3-85)
                             else:
                                 print(f"[Streap_raw] run_conn_recv: {kind} seq={pkt_seq}, expected={session.client_seq} -> dup ACK")
                                 send_pure_ack(s, session)   # dup ACK mang window hiện tại
@@ -1076,6 +1137,9 @@ def run_conn_recv(s: socket.socket, session: conn_struct) -> bytes:
                 if session.error is None:
                     session.error = e
                 session.cv.notify_all()
+        finally:
+            with session.cv:
+                session.out_of_order.clear()   # worker thoát khi CLOSED/RST/error: bỏ các segment đang đệm
     with session.cv:
         start_only = (session.worker_thread == "INIT")
         if start_only or session.worker_thread is None or not session.worker_thread.is_alive():
@@ -1100,83 +1164,62 @@ def run_conn_recv(s: socket.socket, session: conn_struct) -> bytes:
         print(f"[Streap_raw] Error in run_conn_recv: {e}")
         return b""
 
-def wait_for_ack(s, conn_info, start, target, unacked, rtt, ack_seq, need=None):
-    """Wait for the client to ACK up to the last byte of the response, and retransmit lost segments.
+def wait_for_ack(s, conn, target=None, need=None):
+    """Chờ ACK của peer và gửi lại segment bị mất (slide 3-84, 3-88, 3-146).
 
-    Returns (last_byte_acked, all_acked).
-    last_byte_acked = the LAST byte the client has acknowledged (slide 3-146) = SendBase - 1.
-    `start` = first byte of the response, `target` = the byte right after the last byte.
-    Retransmits the OLDEST unacknowledged segment when:
-      - the RTO timer expires (RTO doubles after each expiry), or
-      - exactly 3 consecutive duplicate ACKs arrive (fast retransmit).
-    Gives up after MAX_RETRIES consecutive retransmissions without progress.
-
-    start: sequence bắt đầu của payload trong lần gửi
-    target: sequence ngay sau byte cuối của payload
-    unacked: là conn_info.unacked
-    rtt: là conn_info.rtt
-    trả về (last_byte_acked, all_acked)
-
-    wait_for_ack(s, session, start_seq, None, unacked, rtt, ack_seq) khi kiểm tra timeout/fast retransmit rồi trả về
-    wait_for_ack(s, session, start_seq, target_seq, unacked, rtt, ack_seq) khi chờ ACK đạt mốc của lần gửi
+    Trả về (last_byte_acked, all_acked).
+    last_byte_acked = byte cuối cùng peer đã ACK = SendBase - 1 (slide 3-146).
+    target: sequence ngay sau byte cuối của lần gửi, trả về all_acked = True khi SendBase tới target.
+            None = chỉ kiểm tra timeout/fast retransmit một lượt rồi trả về.
+    need: nếu có, trả về ngay khi send_budget(conn) >= need, tức window đã mở đủ chỗ cho `need` byte (slide 3-95).
+    Gửi lại segment CŨ NHẤT chưa được ACK khi:
+      - timer RTO hết hạn (RTO nhân đôi sau mỗi lần), hoặc
+      - on_ack đánh dấu fast_retransmit_pending (3 duplicate ACK, hoặc partial ACK trong recovery).
+    Bỏ cuộc sau MAX_RETRIES lần gửi lại liên tiếp mà không có tiến triển.
     """
-    poll_only = (target is None) # biến thêm vào dùng để xem hàm này kiểm tra timeout/fast retransmit hay chờ đủ ACK
-    last_byte_acked = (start - 1) & M32          # no byte acknowledged yet
-    if poll_only:
-        last_byte_sent = (conn_info.server_seq - 1) & 32
-    else:
-        last_byte_sent = (target - 1) & M32          # last byte of the response
-    # if seq_diff(start, target) >= 0:             # nothing to wait for
-    #     return last_byte_acked, True
-
-    # client_key = (conn_info.client_ip, conn_info.client_port)
-    # packet_queue = get_packet_queue(client_key)
-    # rto = rtt.rto
-    # retries = 0
-    # dup_count = 0
-    # deadline = time.time() + rto
+    poll_only = target is None   # True: chỉ kiểm tra timeout/fast retransmit một lượt
 
     def retransmit_oldest(reason):
-        record = unacked[0]
+        record = conn.unacked[0]
         seg_seq = record.seq            # seq đầu của phần dữ liệu còn chờ ACK
         seg_chunk = record.payload
         
         sent_at = time.monotonic()
 
         send_tcp_data_segment(
-            s, conn_info.server_ip, conn_info.client_ip,
-            conn_info.server_port, conn_info.client_port,
-            seq=seg_seq, ack_seq=conn_info.client_seq, payload=seg_chunk, window=conn_info.get_rwnd()
+            s, conn.server_ip, conn.client_ip,
+            conn.server_port, conn.client_port,
+            seq=seg_seq, ack_seq=conn.client_seq, payload=seg_chunk, window=conn.get_rwnd()
         )
         record.last_sent_at = sent_at   # slide 81 chapter 3: record retransmit sẽ bị loại khỏi phép lấy mẫu RTT
         record.retransmitted = True
-        conn_info.last_activity = time.time()
-        conn_info.timer_deadline = sent_at + rtt.rto # slide 84, 146 chapter 3
+        conn.last_activity = time.time()
+        conn.timer_deadline = sent_at + conn.rtt.rto # slide 84, 146 chapter 3
         print(f"[Streap_raw] wait_for_ack: RETRANSMIT seq={seg_seq} ({len(seg_chunk)} bytes), "
               f"reason: {reason}, RTO={rto*1000:.0f} ms, attempt {retries}")
 
-    with conn_info.cv:
+    with conn.cv:
         while True:
-            last_byte_acked = (conn_info.send_base - 1) & M32
-            if conn_info.error is not None:
+            last_byte_acked = (conn.send_base - 1) & M32
+            if conn.error is not None:
                 return last_byte_acked, False
             if not poll_only:
-                if seq_diff(conn_info.send_base, target) >= 0:
+                if seq_diff(conn.send_base, target) >= 0:
                     return last_byte_acked, True
-            if conn_info.state == "CLOSED":
+            if conn.state == "CLOSED":
                 raise ConnectionError("Connection đã đóng trước khi hoàn tất gửi")
-            if need is not None and send_budget(conn_info) >= need:
+            if need is not None and send_budget(conn) >= need:
                 return last_byte_acked, False      # flow control (slide 3-95): window đã mở, caller có thể gửi thêm `need` byte
-            if not unacked:
+            if not conn.unacked:
                 if poll_only:
                     return last_byte_acked, True
                 raise RuntimeError("Chưa đạt mốc ACK nhưng buffer gửi đã rỗng")
-            if conn_info.timer_deadline is None:
+            if conn.timer_deadline is None:
                 raise RuntimeError("Có dữ liệu ACK nhưng chưa có timer")
 
-            rto = rtt.rto
-            retries = conn_info.retry_count
-            deadline = conn_info.timer_deadline
+            rto = conn.rtt.rto
+            retries = conn.retry_count
+            deadline = conn.timer_deadline
             left = deadline - time.monotonic()
 
             # slide 84, 146 chapter 3
@@ -1184,84 +1227,37 @@ def wait_for_ack(s, conn_info, start, target, unacked, rtt, ack_seq, need=None):
                 # phần xử lý timeout
                 if retries >= MAX_RETRIES:
                     print(f"[Streap_raw] wait_for_ack: GIVE UP after {retries} retransmissions, last_byte_acked={last_byte_acked}")
-                    conn_info.error = TimeoutError("Đã hết số lần gửi lại cho phép")
-                    conn_info.timer_deadline = None
-                    conn_info.fast_retransmit_pending = False
-                    conn_info.cv.notify_all()
+                    conn.error = TimeoutError("Đã hết số lần gửi lại cho phép")
+                    conn.timer_deadline = None
+                    conn.fast_retransmit_pending = False
+                    conn.cv.notify_all()
                     return last_byte_acked, False
                 retries += 1
-                conn_info.retry_count = retries
-                conn_info.dup_ack_count = 0
-                conn_info.fast_retransmit_pending = False
+                conn.retry_count = retries
+                conn.dup_ack_count = 0
+                conn.fast_retransmit_pending = False
+                if conn.peer_rwnd > 0:          # probe zero-window bị mất không phải dấu hiệu nghẽn mạng
+                    flight_size = seq_diff(conn.server_seq, conn.send_base)
+                    conn.congestion.on_timeout(flight_size, conn.server_seq)   # slide 3-125: timeout -> cwnd = 1 MSS
+                    log_congestion(conn, "RTO")
 
                 rto = min(rto * 2, MAX_RTO)          # next wait is twice as long (exponential backoff)
-                rtt.rto = rto
+                conn.rtt.rto = rto
                 retransmit_oldest("RTO expired")     # RTO trong log là khoảng chờ mới
                 if poll_only:
                     return last_byte_acked, False
                 continue
-            # try:
-            #     packet, addr = packet_queue.get(timeout=left)
-            # except queue.Empty:
-            #     continue
-
-            # ihl = (packet[0] & 0x0F) * 4
-            # tcp_packet = packet[ihl:]
-            # if len(tcp_packet) < 20:
-            #     continue
-            # tcph = struct.unpack('!HHLLBBHHH', tcp_packet[:20])
-            # src_port, dest_port, pkt_ack, flags = tcph[0], tcph[1], tcph[3], tcph[5]
-            # if src_port != conn_info.client_port or dest_port != conn_info.server_port:
-            #     continue
-            # if not (flags & 0x10):                   # no ACK flag
-            #     continue
-
-            # new_last = (pkt_ack - 1) & M32           # ACK number = next byte expected, so last byte received = ACK - 1
-            # if seq_diff(new_last, last_byte_acked) > 0:          # NEW ACK: advance
-            #     last_byte_acked = new_last
-            #     newest_sent_at = None
-            #     for seg_seq in list(unacked):
-            #         seg_chunk, seg_sent_at, was_retx = unacked[seg_seq]
-            #         seg_last_byte = (seg_seq + len(seg_chunk) - 1) & M32     # last byte of the segment
-            #         if seq_diff(last_byte_acked, seg_last_byte) >= 0:
-            #             del unacked[seg_seq]
-            #             if not was_retx:             # Karn: do not sample RTT from retransmitted segments
-            #                 newest_sent_at = seg_sent_at
-            #     if newest_sent_at is not None:
-            #         sample = time.time() - newest_sent_at
-            #         rtt.update(sample)
-            #         print(f"[Streap_raw] wait_for_ack: RTT sample={sample*1000:.1f} ms, "
-            #             f"Est={rtt.est*1000:.1f} ms, Dev={rtt.dev*1000:.1f} ms, RTO={rtt.rto*1000:.1f} ms")
-            #     print(f"[Streap_raw] wait_for_ack: ACK={pkt_ack} (last_byte_acked={last_byte_acked}, "
-            #         f"{seq_diff(last_byte_sent, last_byte_acked)} bytes remaining, {len(unacked)} unacked segments)")
-            #     if seq_diff(last_byte_acked, last_byte_sent) >= 0:
-            #         return last_byte_acked, True
-            #     retries = 0
-            #     dup_count = 0
-            #     rto = rtt.rto
-            #     deadline = time.time() + rto         # progress made: restart the timer
-
-            # elif new_last == last_byte_acked and unacked:        # DUPLICATE ACK
-            #     tcp_hdr_len = ((tcp_packet[12] >> 4) & 0x0F) * 4
-            #     pure_ack = len(tcp_packet) == tcp_hdr_len and not (flags & 0x07)   # no SYN/RST/FIN, no data
-            #     if pure_ack:
-            #         dup_count += 1
-            #         print(f"[Streap_raw] wait_for_ack: duplicate ACK #{dup_count} (ack={pkt_ack})")
-            #         if dup_count == 3:
-            #             retransmit_oldest("3 duplicate ACKs (fast retransmit)")
-            #             deadline = time.time() + rto
-
             # slide 88 chapter 3
             # trách nhiệm xử lý ACK đã được chuyển sang hàm on_ack()
-            if conn_info.fast_retransmit_pending:
-                conn_info.fast_retransmit_pending = False
-                retransmit_oldest("3 duplicate ACKs cần fast retransmit")
+            if conn.fast_retransmit_pending:
+                conn.fast_retransmit_pending = False
+                retransmit_oldest("fast retransmit (3 duplicate ACK hoặc partial ACK)")
                 if poll_only:
                     return last_byte_acked, False
                 continue
             if poll_only:
                 return last_byte_acked, False
-            conn_info.cv.wait(timeout=left)
+            conn.cv.wait(timeout=left)
             
 def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> int:
     """
@@ -1296,12 +1292,11 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
                 return -1
             if session.state not in ("ESTABLISHED", "CLOSE_WAIT"):
                 raise ConnectionError("Trạng thái connection không cho phép gửi dữ liệu mới")
-            start_seq = session.server_seq
 
         # server_seq dùng để biểu diễn sequence dành cho byte dữ liệu mới tiếp theo (chapter 3 tương ứng với NextSeqNum)
         offset = 0
         while offset < len(payload):
-            wait_for_ack(s, session, start_seq, None, session.unacked, session.rtt, session.client_seq) # kiểm tra timeout/fast retransmit giữa các segment (Reliability, giữ nguyên).
+            wait_for_ack(s, session) # kiểm tra timeout/fast retransmit giữa các segment (Reliability, giữ nguyên).
             with session.cv:
                 if session.error is not None:
                     return -1
@@ -1338,22 +1333,21 @@ def run_conn_send(s: socket.socket, conn_info: conn_struct, payload: bytes) -> i
 
             if n == 0:
                 # vẫn có RTO / fast retransmit khi chờ; trả về khi window đủ chỗ cho `want` byte
-                wait_for_ack(s, session, start_seq, session.server_seq, session.unacked, session.rtt, session.client_seq, need=want)
+                wait_for_ack(s, session, target=session.server_seq, need=want)
                 continue
             offset += n
             total += n
 
         with session.cv:
             target_seq = session.server_seq # ACK phải tiến đến mốc này để xác nhận hết lần gửi
-            ack_seq = session.client_seq
         print(f"[Streap_raw] run_conn_send Sent {total} bytes in segments to {client_ip}:{client_port}")
-        last_byte_acked, all_acked = wait_for_ack(s, session, start_seq, target_seq, session.unacked, session.rtt, ack_seq)   # start_seq into wait_for_ack()
+        last_byte_acked, all_acked = wait_for_ack(s, session, target=target_seq)
 
         with session.cv:
             print(f"[Streap_raw] run_conn_send ACK {'COMPLETE' if all_acked else 'INCOMPLETE'}: LastByteAcked={last_byte_acked}, LastByteSent={(target_seq - 1) & M32}, {len(session.unacked)} unacked segments")
         if not all_acked:
-            print(f"[Streap_raw] run_conn_send FAILED: client did not ACK all data")
-            return -1            # không lùi server_seq về start_seq khi chưa được ACK toàn bộ
+            print("[Streap_raw] run_conn_send FAILED: client did not ACK all data")
+            return -1            # không lùi server_seq khi chưa được ACK toàn bộ
 
         return total
 
@@ -1400,7 +1394,6 @@ def close_connection(s: socket.socket, conn_info: conn_struct):
                 session.state = "LAST_ACK"
             else:
                 session.state = "FIN_WAIT_1"
-            ack_seq = session.client_seq
     if already_closed:
         with connections_lock:
             connections.pop(client_key, None)
